@@ -10,6 +10,7 @@ import asyncio
 import base64
 import html as html_lib
 import json
+import logging
 import os
 import re
 import shutil
@@ -48,6 +49,9 @@ except ImportError:
 APP_NAME = "Termux Read Aloud"
 BASE_DIR = os.path.expanduser("~/.termux_web_reader")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+LOG_FILE = os.path.join(BASE_DIR, "termux_read_aloud.log")
+LOGGING_ENABLED = False
+
 DEFAULT_SETTINGS = {
     "engine": "edge-tts" if HAS_EDGE_TTS else "espeak",
     "voice": "en-US-ChristopherNeural",
@@ -56,10 +60,45 @@ DEFAULT_SETTINGS = {
 
 ALLOWED_EXTENSIONS = {'.pdf', '.txt', '.md', '.markdown', '.html', '.htm', '.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp', '.mp4', '.mkv', '.webm', '.avi', '.mov', '.mp3', '.wav', '.m4a', '.ogg'}
 
-def log(*args): print("[read-aloud]", *args, flush=True)
+def setup_logging():
+    global LOGGING_ENABLED
+    LOGGING_ENABLED = True
+    os.makedirs(BASE_DIR, exist_ok=True)
+    logging.basicConfig(
+        filename=LOG_FILE,
+        level=logging.INFO,
+        format='%(asctime)s - %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+
+def log(*args):
+    msg = " ".join(str(a) for a in args)
+    print("[read-aloud]", msg, flush=True)
+    if LOGGING_ENABLED:
+        logging.info(msg)
 
 def is_termux():
     return 'com.termux' in os.environ.get('PREFIX', '') or os.path.exists('/data/data/com.termux')
+
+def open_browser(url):
+    try:
+        if is_termux():
+            if shutil.which("termux-open-url"):
+                subprocess.Popen(["termux-open-url", url])
+            elif shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", url])
+            else:
+                subprocess.Popen(["am", "start", "-a", "android.intent.action.VIEW", "-d", url])
+        else:
+            if shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", url])
+            elif shutil.which("open"): 
+                subprocess.Popen(["open", url])
+            else:
+                import webbrowser
+                webbrowser.open(url)
+    except Exception as e:
+        log(f"Could not auto-open browser: {e}. Please open {url} manually.")
 
 def run_auto_setup():
     log("Running automatic dependency setup...")
@@ -97,7 +136,8 @@ def run_auto_setup():
             "espeak": "espeak",
             "mpv": "mpv",
             "ffmpeg": "ffmpeg",
-            "tesseract": "tesseract"
+            "tesseract": "tesseract",
+            "wget": "wget"
         }
         
         if not has_pil:
@@ -123,6 +163,36 @@ def run_auto_setup():
                         has_pil = True
                 except Exception:
                     log(f"Warning: Failed to install {pkg_name}.")
+
+        # Piper TTS Auto-Install
+        piper_found = shutil.which("piper-tts") or shutil.which("piper")
+        if not piper_found:
+            log("Installing Piper TTS for Termux...")
+            deb_url = "https://github.com/gyroing/piper-tts-for-termux/releases/download/v1.2-android-termux/piper-tts-cli-1.2.deb"
+            deb_path = os.path.join(BASE_DIR, "piper-tts.deb")
+            os.makedirs(BASE_DIR, exist_ok=True)
+            try:
+                subprocess.run(["wget", "-q", "-O", deb_path, deb_url], check=True)
+                subprocess.run(["dpkg", "-i", deb_path], check=True)
+                if os.path.exists(deb_path): os.remove(deb_path)
+            except Exception as e:
+                log(f"Warning: Failed to install Piper TTS: {e}")
+
+        piper_voices_dir = os.path.expanduser("~/piper-voices")
+        os.makedirs(piper_voices_dir, exist_ok=True)
+        onnx_path = os.path.join(piper_voices_dir, "en_US-lessac-medium.onnx")
+        json_path = os.path.join(piper_voices_dir, "en_US-lessac-medium.onnx.json")
+        
+        if not os.path.exists(onnx_path):
+            log("Downloading Piper default voice (en_US-lessac-medium)...")
+            voice_url = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx?download=true"
+            try: subprocess.run(["wget", "-q", "-O", onnx_path, voice_url], check=True)
+            except Exception: pass
+            
+        if not os.path.exists(json_path):
+            voice_json_url = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json?download=true"
+            try: subprocess.run(["wget", "-q", "-O", json_path, voice_json_url], check=True)
+            except Exception: pass
 
     if missing_py:
         log(f"Installing missing Python packages: {', '.join(missing_py)}")
@@ -188,6 +258,16 @@ def load_settings():
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f: data = json.load(f)
         out = dict(DEFAULT_SETTINGS)
         out.update({k: data.get(k, v) for k, v in DEFAULT_SETTINGS.items()})
+        
+        eng = out.get("engine", "edge-tts")
+        voice = out.get("voice", "")
+        if eng == "espeak" and ("Neural" in voice or "lessac" in voice or not voice):
+            out["voice"] = "en-us"
+        elif eng == "piper" and ("Neural" in voice or voice == "en-us" or not voice):
+            out["voice"] = "en_US-lessac-medium"
+        elif eng == "edge-tts" and ("lessac" in voice or voice == "en-us" or not voice):
+            out["voice"] = "en-US-ChristopherNeural"
+            
         return out
     except Exception: return dict(DEFAULT_SETTINGS)
 
@@ -206,6 +286,9 @@ def which_any(names):
 def find_espeak(override=None):
     if override and os.path.isfile(override) and os.access(override, os.X_OK): return override
     return which_any(["espeak-ng", "espeak"])
+
+def find_piper():
+    return which_any(["piper-tts", "piper"])
 
 def find_chromium(override=None):
     if override and os.path.isfile(override) and os.access(override, os.X_OK): return override
@@ -444,6 +527,18 @@ def get_espeak_voices(espeak_bin):
         return res
     except Exception: return []
 
+def get_piper_voices():
+    voices_dir = os.path.expanduser("~/piper-voices")
+    voices = []
+    if os.path.isdir(voices_dir):
+        for f in os.listdir(voices_dir):
+            if f.endswith(".onnx") and not f.endswith(".json"):
+                name = f.replace(".onnx", "")
+                voices.append({"value": name, "language": name.split("_")[0] if "_" in name else "unknown", "age_gender": "Neural", "name": name})
+    if not voices:
+        voices.append({"value": "en_US-lessac-medium", "language": "en", "age_gender": "Neural", "name": "en_US-lessac-medium"})
+    return voices
+
 def transcribe_audio_google(wav_path):
     if not HAS_SR:
         raise RuntimeError("SpeechRecognition is not installed.")
@@ -556,11 +651,17 @@ class SpeechManager:
         self.media_type = None
         self.stop_event, self.skip_event = threading.Event(), threading.Event()
         self.settings = load_settings()
-        self.espeak_bin, self.chromium_bin, self.player_bin = find_espeak(espeak_override), find_chromium(chromium_override), find_player()
+        self.espeak_bin = find_espeak(espeak_override)
+        self.chromium_bin = find_chromium(chromium_override)
+        self.player_bin = find_player()
+        self.piper_bin = find_piper()
+        
+        piper_model_default = os.path.expanduser("~/piper-voices/en_US-lessac-medium.onnx")
+        self.has_piper = self.piper_bin is not None and os.path.exists(piper_model_default)
 
     def update_settings(self, data):
         with self.lock:
-            if data.get("engine") in ("espeak", "edge-tts"): self.settings["engine"] = data["engine"]
+            if data.get("engine") in ("espeak", "edge-tts", "piper"): self.settings["engine"] = data["engine"]
             if data.get("voice"): self.settings["voice"] = data["voice"]
             self.settings["speed"] = clamp(data.get("speed", self.settings["speed"]), 50, 200, 100)
             self.settings["pitch"] = clamp(data.get("pitch", self.settings["pitch"]), 50, 150, 100)
@@ -572,7 +673,8 @@ class SpeechManager:
         with self.lock:
             return {"state": self.state, "error": self.error, "current_word_index": self.current_word_index, 
                     "total_words": self.total_words, "settings": dict(self.settings),
-                    "has_edge_tts": HAS_EDGE_TTS, "has_espeak": self.espeak_bin is not None, "session_id": self.session_id,
+                    "has_edge_tts": HAS_EDGE_TTS, "has_espeak": self.espeak_bin is not None, "has_piper": self.has_piper, 
+                    "session_id": self.session_id,
                     "can_pause": self.state == "speaking", "can_resume": self.state == "paused", 
                     "can_stop": self.state in ("speaking", "paused", "fetching", "extracting")}
 
@@ -677,6 +779,12 @@ class SpeechManager:
             self.media_url = None
             self.media_type = None
             
+            # CRITICAL FIX: Reset text data immediately so UI doesn't render old text
+            self.display_html = ""
+            self.words = []
+            self.total_words = 0
+            self.current_word_index = -1
+            
         def task():
             try:
                 html_raw, engine, final_url = fetch_url(url, self.chromium_bin)
@@ -710,6 +818,12 @@ class SpeechManager:
             self.state, self.source, self.error = "extracting", filename, None
             self.media_url = None
             self.media_type = None
+            
+            # CRITICAL FIX: Reset text data immediately so UI doesn't render old text
+            self.display_html = ""
+            self.words = []
+            self.total_words = 0
+            self.current_word_index = -1
             
         def task():
             try:
@@ -771,7 +885,9 @@ class SpeechManager:
             batch_words = self.words[start_idx:end_idx]
             if not batch_words: break
             
-            batch_text = " ".join(batch_words)
+            batch_text = " ".join(batch_words).strip()
+            if not batch_text: break
+            
             s = self.settings
             engine = s.get("engine", "espeak")
             mapped = map_settings(s["speed"], s["pitch"], s["volume"])
@@ -785,13 +901,91 @@ class SpeechManager:
                     comm = edge_tts.Communicate(batch_text, s["voice"], rate=mapped["edge"]["rate"], volume=mapped["edge"]["volume"], pitch=mapped["edge"]["pitch"])
                     await comm.save(tmp.name)
                 try: asyncio.run(gen())
-                except Exception as exc: self.error = str(exc); return
+                except Exception as exc: 
+                    log(f"Edge-TTS exception: {exc}")
+                    self.error = str(exc); return
+                
+            elif engine == "piper" and self.piper_bin:
+                voice_name = s.get('voice', 'en_US-lessac-medium')
+                model_path = os.path.expanduser(f"~/piper-voices/{voice_name}.onnx")
+                voices_dir = os.path.expanduser("~/piper-voices")
+                
+                piper_success = False
+                attempts = []
+
+                # Attempt 1: User's exact pattern (-p stdout redirect) with cwd
+                try:
+                    with open(tmp.name, 'wb') as f_out:
+                        res = subprocess.run([self.piper_bin, "-m", voice_name, "-p", "--", batch_text], 
+                                             stdout=f_out, stderr=subprocess.PIPE, cwd=voices_dir)
+                    if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                        piper_success = True
+                    else:
+                        attempts.append(f"Attempt 1 (-p stdout): {res.stderr.decode('utf-8', errors='ignore').strip()}")
+                except Exception as e:
+                    attempts.append(f"Attempt 1 Exception: {e}")
+
+                # Attempt 2: -m name -f file -- text (with cwd)
+                if not piper_success:
+                    try:
+                        res = subprocess.run([self.piper_bin, "-m", voice_name, "-f", tmp.name, "--", batch_text], 
+                                             capture_output=True, text=True, cwd=voices_dir)
+                        if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                            piper_success = True
+                        else:
+                            attempts.append(f"Attempt 2 (-f file): {res.stderr.strip()}")
+                    except Exception as e:
+                        attempts.append(f"Attempt 2 Exception: {e}")
+
+                # Attempt 3: Absolute path to model
+                if not piper_success:
+                    try:
+                        res = subprocess.run([self.piper_bin, "-m", model_path, "-f", tmp.name, "--", batch_text], 
+                                             capture_output=True, text=True)
+                        if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                            piper_success = True
+                        else:
+                            attempts.append(f"Attempt 3 (abs path): {res.stderr.strip()}")
+                    except Exception as e:
+                        attempts.append(f"Attempt 3 Exception: {e}")
+
+                # Attempt 4: stdin instead of -- text
+                if not piper_success:
+                    try:
+                        res = subprocess.run([self.piper_bin, "-m", voice_name, "-f", tmp.name], 
+                                             input=batch_text, capture_output=True, text=True, cwd=voices_dir)
+                        if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                            piper_success = True
+                        else:
+                            attempts.append(f"Attempt 4 (stdin): {res.stderr.strip()}")
+                    except Exception as e:
+                        attempts.append(f"Attempt 4 Exception: {e}")
+
+                if not piper_success:
+                    err_msg = "Piper TTS failed all attempts.\n" + "\n".join(attempts)
+                    log(err_msg)
+                    self.error = "Piper TTS failed. Check logs for details."
+                    return
+                        
             else:
-                if not self.espeak_bin: self.error = "espeak not found"; return
+                if not self.espeak_bin: 
+                    self.error = "espeak not found"
+                    log("Espeak binary not found.")
+                    return
                 e = mapped["espeak"]
                 try:
-                    subprocess.run([self.espeak_bin, "-v", s["voice"], "-s", str(e["speed"]), "-p", str(e["pitch"]), "-a", str(e["volume"]), "-w", tmp.name, "--", batch_text], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except Exception as exc: self.error = str(exc); return
+                    res = subprocess.run(
+                        [self.espeak_bin, "-v", s["voice"], "-s", str(e["speed"]), "-p", str(e["pitch"]), "-a", str(e["volume"]), "-w", tmp.name, "--", batch_text],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode != 0:
+                        log(f"Espeak failed: {res.stderr}")
+                        self.error = f"espeak failed: {res.stderr}"
+                        return
+                except Exception as exc: 
+                    log(f"Espeak exception: {exc}")
+                    self.error = str(exc)
+                    return
 
             actual_duration = get_audio_duration(tmp.name)
             
@@ -804,11 +998,17 @@ class SpeechManager:
                 try: self.proc.send_signal(signal.SIGSTOP)
                 except Exception: pass
 
-            weights = [max(1, len(w)) for w in batch_words]
+            weights = []
+            for w in batch_words:
+                w_len = len(w)
+                base = 1.5 + (0.15 * w_len) 
+                if w.endswith((',', '.', '!', '?', ';', ':')):
+                    base += 0.5
+                weights.append(base)
             total_weight = sum(weights)
             
             if actual_duration and actual_duration > 0.1:
-                total_time = actual_duration
+                total_time = actual_duration + 0.2 
             else:
                 wpm = s["speed"] if engine == "espeak" else 150 * (s["speed"] / 100)
                 total_time = (len(batch_words) / wpm) * 60.0 if wpm > 0 else 10.0
@@ -908,12 +1108,12 @@ header{text-align:center;margin-bottom:20px}
 label{display:block;margin:10px 0 8px;color:#dbeafe;font-size:13px;font-weight:700}
 input,textarea,select{width:100%;background:rgba(15,23,42,0.90);color:var(--text);border:1px solid rgba(71,85,105,0.85);border-radius:12px;padding:12px;font-size:16px;outline:none}
 textarea{min-height:180px;resize:vertical;line-height:1.5}
-.btn{border:0;border-radius:12px;padding:14px;font-weight:700;font-size:15px;color:white;cursor:pointer;background:#334155;transition:transform 0.1s, opacity 0.2s;width:100%}
+.btn{border:0;border-radius:12px;padding:14px 8px;font-weight:700;font-size:15px;color:white;cursor:pointer;background:#334155;transition:transform 0.1s, opacity 0.2s;width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .btn:active{transform:scale(0.98)}
 .btn:disabled{opacity:0.45;cursor:not-allowed}
 .primary{margin-top:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2))}
 .danger{background:linear-gradient(135deg,#dc2626,#7f1d1d)}
-.controls{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:12px}
+.controls{display:grid;grid-template-columns:repeat(auto-fit, minmax(100px, 1fr));gap:8px;margin-top:12px}
 .status-pill{display:inline-block;padding:7px 11px;border-radius:999px;font-size:12px;font-weight:900;background:rgba(148,163,184,0.14);color:#cbd5e1}
 .status-speaking{background:rgba(34,197,94,0.15);color:#4ade80}
 .status-paused{background:rgba(245,158,11,0.15);color:#fbbf24}
@@ -1041,14 +1241,38 @@ async function loadEngines() {
   const st = await api("/api/status"); const sel = $("engine_sel"); sel.innerHTML = "";
   if (st.has_edge_tts) sel.add(new Option("Edge TTS (Neural)", "edge-tts"));
   if (st.has_espeak) sel.add(new Option("espeak (Offline)", "espeak"));
-  sel.value = st.settings.engine || "espeak";
+  if (st.has_piper) sel.add(new Option("Piper TTS (Local Neural)", "piper"));
+  
+  sel.value = st.settings.engine || "edge-tts";
+  if (!sel.value && sel.options.length > 0) {
+      sel.value = sel.options[0].value;
+  }
 }
 async function loadVoices() {
   const data = await api("/api/voices"); const sel = $("voice"); sel.innerHTML = "";
   data.voices.forEach(v => sel.add(new Option(v.language + " - " + v.name, v.value)));
   if (state.settings.voice) sel.value = state.settings.voice;
 }
-async function changeEngine() { await api("/api/settings", "POST", {engine: $("engine_sel").value}); await loadVoices(); }
+async function changeEngine() { 
+    const newEngine = $("engine_sel").value;
+    await api("/api/settings", "POST", {engine: newEngine}); 
+    await loadVoices(); 
+    
+    const sel = $("voice");
+    if (newEngine === "espeak") {
+        sel.value = "en-us";
+    } else if (newEngine === "piper") {
+        sel.value = "en_US-lessac-medium";
+    } else if (newEngine === "edge-tts") {
+        sel.value = "en-US-ChristopherNeural";
+    }
+    
+    if (!sel.value && sel.options.length > 0) {
+        sel.value = sel.options[0].value;
+    }
+    
+    await pushSettings(); 
+}
 async function pushSettings() { await api("/api/settings", "POST", { voice: $("voice").value, speed: +$("speed").value, pitch: +$("pitch").value, volume: +$("volume").value }); }
 async function speakUrl() { 
     if(!$("url").value) return; 
@@ -1168,7 +1392,7 @@ async function poll() {
           $("words_container").innerHTML = `<span style="color:#f87171;">Error: ${st.error || "Unknown error"}</span>`;
       } else { 
           $("progress").textContent = "0 / 0"; 
-          if(loaded_text_session !== -1) { 
+          if(loaded_text_session !== -1 && st.state === "idle") { 
               $("words_container").innerHTML = "Nothing is playing."; 
               $("media-preview").classList.add("hidden");
               $("media-preview").innerHTML = "";
@@ -1245,7 +1469,9 @@ class ReaderHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/text": self._json(type(self).manager.get_text())
         elif self.path == "/api/voices":
             m = type(self).manager; eng = m.settings.get("engine", "espeak")
-            voices = get_edge_voices() if eng == "edge-tts" else get_espeak_voices(m.espeak_bin)
+            if eng == "edge-tts": voices = get_edge_voices()
+            elif eng == "piper": voices = get_piper_voices()
+            else: voices = get_espeak_voices(m.espeak_bin)
             self._json({"voices": voices, "engine": eng})
         else: self._json({"error": "not found"}, 404)
     def do_POST(self):
@@ -1288,16 +1514,25 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--espeak", default=None)
     parser.add_argument("--chromium", default=None)
+    parser.add_argument("--logging", action="store_true", help="Enable file logging to ~/.termux_web_reader/termux_read_aloud.log")
     args = parser.parse_args()
     
+    if args.logging:
+        setup_logging()
+        log("File logging enabled. Saving to", LOG_FILE)
+        
     run_auto_setup()
     
     manager = SpeechManager(espeak_override=args.espeak, chromium_override=args.chromium)
     ReaderHandler.manager = manager
     
     log(f"{APP_NAME} listening on http://{args.host}:{args.port}")
-    log(f"Engines: Edge-TTS ({'Yes' if HAS_EDGE_TTS else 'No'}), espeak ({'Yes' if manager.espeak_bin else 'No'})")
+    log(f"Engines: Edge-TTS ({'Yes' if HAS_EDGE_TTS else 'No'}), espeak ({'Yes' if manager.espeak_bin else 'No'}), Piper ({'Yes' if manager.has_piper else 'No'})")
     log(f"Audio Player: {manager.player_bin or 'Not Found'}")
+    
+    url = f"http://{args.host}:{args.port}/"
+    log(f"Opening browser at {url}...")
+    open_browser(url)
     
     ReaderServer((args.host, args.port), ReaderHandler).serve_forever()
 
