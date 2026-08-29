@@ -46,6 +46,12 @@ try:
 except ImportError:
     HAS_SR = False
 
+try:
+    from readability import Document
+    HAS_READABILITY = True
+except ImportError:
+    HAS_READABILITY = False
+
 APP_NAME = "Termux Read Aloud"
 BASE_DIR = os.path.expanduser("~/.termux_web_reader")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
@@ -56,6 +62,8 @@ DEFAULT_SETTINGS = {
     "engine": "edge-tts" if HAS_EDGE_TTS else "espeak",
     "voice": "en-US-ChristopherNeural",
     "speed": 100, "pitch": 100, "volume": 100,
+    "ua_mode": "desktop",
+    "reader_mode": "off"
 }
 
 ALLOWED_EXTENSIONS = {'.pdf', '.txt', '.md', '.markdown', '.html', '.htm', '.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp', '.mp4', '.mkv', '.webm', '.avi', '.mov', '.mp3', '.wav', '.m4a', '.ogg'}
@@ -109,7 +117,9 @@ def run_auto_setup():
         "pypdf": "pypdf",
         "packaging": "packaging",
         "markdown": "markdown",
-        "SpeechRecognition": "speech_recognition"
+        "SpeechRecognition": "speech_recognition",
+        "lxml": "lxml",
+        "readability-lxml": "readability"
     }
     
     missing_py = []
@@ -219,7 +229,7 @@ def run_auto_setup():
             except Exception as e:
                 log(f"Warning: Failed to install pytesseract: {e}")
 
-    global HAS_EDGE_TTS, HAS_BS4, HAS_SR
+    global HAS_EDGE_TTS, HAS_BS4, HAS_SR, HAS_READABILITY
     try:
         import edge_tts
         HAS_EDGE_TTS = True
@@ -237,6 +247,12 @@ def run_auto_setup():
         HAS_SR = True
     except ImportError:
         HAS_SR = False
+
+    try:
+        from readability import Document
+        HAS_READABILITY = True
+    except ImportError:
+        HAS_READABILITY = False
         
     log("Setup complete.")
 
@@ -387,10 +403,9 @@ def build_plain_text_display(text):
                 para_html.append(span)
                 words_list.append(clean_word)
                 word_idx += 1
-            para_html.append("<br>")
-        if para_html and para_html[-1] == "<br>":
-            para_html.pop()
-        html_parts.append(f"<p>{' '.join(para_html)}</p>")
+        
+        if para_html:
+            html_parts.append(f"<p>{' '.join(para_html)}</p>")
         
     return "".join(html_parts), words_list
 
@@ -492,17 +507,24 @@ def html_to_text_fallback(html):
     if title and not text.startswith(title): text = f"{title}\n\n{text}"
     return text.strip()
 
-def fetch_with_chromium(url, chromium_bin):
-    base_args = ["--no-sandbox", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--headless=new", "--dump-dom", "--user-agent=Mozilla/5.0 (X11; Linux x86_64) Chrome/122.0.0.0 Safari/537.36"]
+def fetch_with_chromium(url, chromium_bin, ua):
+    base_args = ["--no-sandbox", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--headless=new", "--dump-dom", f"--user-agent={ua}"]
     proc = subprocess.run([chromium_bin] + base_args + [url], capture_output=True, timeout=75)
     return proc.stdout.decode("utf-8", "replace")
 
-def fetch_url(url, chromium_bin):
+def fetch_url(url, chromium_bin, ua_mode="desktop"):
     if not re.match(r"^https?://", url, re.I): url = "https://" + url
+    
+    if ua_mode == "mobile":
+        ua = "Mozilla/5.0 (Linux; Android 10; SM-G996B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+    else:
+        ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
     if chromium_bin:
-        try: return fetch_with_chromium(url, chromium_bin), "chromium", url
+        try: return fetch_with_chromium(url, chromium_bin, ua), "chromium", url
         except Exception as exc: log("Chromium failed:", exc)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Chrome/122.0.0.0"})
+        
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
     with urllib.request.urlopen(req, timeout=35) as resp:
         return resp.read().decode(resp.headers.get_content_charset() or "utf-8", "replace"), "urllib", url
 
@@ -510,7 +532,10 @@ def get_edge_voices():
     if not HAS_EDGE_TTS: return []
     async def fetch(): return await edge_tts.list_voices()
     try:
-        voices = asyncio.run(fetch())
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        voices = loop.run_until_complete(fetch())
+        loop.close()
         res = [{"value": v["ShortName"], "language": v.get("Locale", ""), "age_gender": v.get("Gender", ""), "name": v.get("ShortName", "")} for v in voices]
         res.sort(key=lambda x: x["language"].lower())
         return res
@@ -666,6 +691,8 @@ class SpeechManager:
             self.settings["speed"] = clamp(data.get("speed", self.settings["speed"]), 50, 200, 100)
             self.settings["pitch"] = clamp(data.get("pitch", self.settings["pitch"]), 50, 150, 100)
             self.settings["volume"] = clamp(data.get("volume", self.settings["volume"]), 50, 200, 100)
+            if data.get("ua_mode") in ("desktop", "mobile"): self.settings["ua_mode"] = data["ua_mode"]
+            if data.get("reader_mode") in ("on", "off"): self.settings["reader_mode"] = data["reader_mode"]
             save_settings(self.settings)
             return dict(self.settings)
 
@@ -693,7 +720,11 @@ class SpeechManager:
         if not self.proc: return
         try: self.proc.send_signal(signal.SIGCONT)
         except Exception: pass
-        try: self.proc.terminate()
+        try: 
+            self.proc.terminate()
+            time.sleep(0.05)
+            if self.proc.poll() is None:
+                self.proc.kill() # Force kill immediately if terminate fails
         except Exception: pass
         self.proc = None
 
@@ -701,6 +732,16 @@ class SpeechManager:
         with self.lock:
             self.stop_event.set(); self.skip_event.clear(); self._terminate_proc()
             self.current_word_index = -1; self.state = "idle"
+            return True
+
+    def start(self):
+        with self.lock:
+            if self.total_words == 0: return False
+            self.current_word_index = 0
+            self.skip_event.set(); self._terminate_proc(); self.stop_event.clear()
+            self.session_id += 1
+            self.state = "speaking"
+            threading.Thread(target=self._worker, args=(self.session_id,), daemon=True).start()
             return True
 
     def reset_tool(self):
@@ -779,15 +820,30 @@ class SpeechManager:
             self.media_url = None
             self.media_type = None
             
-            # CRITICAL FIX: Reset text data immediately so UI doesn't render old text
             self.display_html = ""
             self.words = []
             self.total_words = 0
             self.current_word_index = -1
             
+            s = self.settings
+            
         def task():
             try:
-                html_raw, engine, final_url = fetch_url(url, self.chromium_bin)
+                html_raw, engine, final_url = fetch_url(url, self.chromium_bin, s.get("ua_mode", "desktop"))
+                
+                # Reading Mode Logic
+                if s.get("reader_mode", "off") == "on" and HAS_READABILITY:
+                    try:
+                        doc = Document(html_raw)
+                        summary_html = doc.summary()
+                        # Fallback if readability chopped too much text (common issue with Readability algorithm)
+                        if len(summary_html) < len(html_raw) * 0.15:
+                            log("Reader mode extracted too little text, falling back to full page.")
+                        else:
+                            html_raw = summary_html
+                    except Exception as e:
+                        log(f"Reader mode failed: {e}")
+                        
                 display_html, words = process_input(html_raw, 'html')
                 if not words: raise RuntimeError("No readable text found")
                 with self.lock:
@@ -819,7 +875,6 @@ class SpeechManager:
             self.media_url = None
             self.media_type = None
             
-            # CRITICAL FIX: Reset text data immediately so UI doesn't render old text
             self.display_html = ""
             self.words = []
             self.total_words = 0
@@ -879,193 +934,210 @@ class SpeechManager:
     def _worker(self, session):
         BATCH_SIZE = 25
         while self.current_word_index < self.total_words:
-            if session != self.session_id or self.stop_event.is_set(): break
-            start_idx = self.current_word_index
-            end_idx = min(self.total_words, start_idx + BATCH_SIZE)
-            batch_words = self.words[start_idx:end_idx]
-            if not batch_words: break
-            
-            batch_text = " ".join(batch_words).strip()
-            if not batch_text: break
-            
-            s = self.settings
-            engine = s.get("engine", "espeak")
-            mapped = map_settings(s["speed"], s["pitch"], s["volume"])
-            
-            suffix = ".mp3" if (engine == "edge-tts" and HAS_EDGE_TTS) else ".wav"
-            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            tmp.close()
-            
-            if engine == "edge-tts" and HAS_EDGE_TTS:
-                async def gen():
-                    comm = edge_tts.Communicate(batch_text, s["voice"], rate=mapped["edge"]["rate"], volume=mapped["edge"]["volume"], pitch=mapped["edge"]["pitch"])
-                    await comm.save(tmp.name)
-                try: asyncio.run(gen())
-                except Exception as exc: 
-                    log(f"Edge-TTS exception: {exc}")
-                    self.error = str(exc); return
+            try:
+                if session != self.session_id or self.stop_event.is_set(): break
+                start_idx = self.current_word_index
+                end_idx = min(self.total_words, start_idx + BATCH_SIZE)
+                batch_words = self.words[start_idx:end_idx]
+                if not batch_words: break
                 
-            elif engine == "piper" and self.piper_bin:
-                voice_name = s.get('voice', 'en_US-lessac-medium')
-                model_path = os.path.expanduser(f"~/piper-voices/{voice_name}.onnx")
-                voices_dir = os.path.expanduser("~/piper-voices")
+                batch_text = " ".join(batch_words).strip()
+                # Sanitize control characters that crash TTS engines
+                batch_text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', '', batch_text)
                 
-                piper_success = False
-                attempts = []
+                if not batch_text: 
+                    self.current_word_index = start_idx + len(batch_words)
+                    continue
+                
+                s = self.settings
+                engine = s.get("engine", "espeak")
+                mapped = map_settings(s["speed"], s["pitch"], s["volume"])
+                
+                suffix = ".mp3" if (engine == "edge-tts" and HAS_EDGE_TTS) else ".wav"
+                tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+                tmp.close()
+                
+                if engine == "edge-tts" and HAS_EDGE_TTS:
+                    async def gen():
+                        comm = edge_tts.Communicate(batch_text, s["voice"], rate=mapped["edge"]["rate"], volume=mapped["edge"]["volume"], pitch=mapped["edge"]["pitch"])
+                        await asyncio.wait_for(comm.save(tmp.name), timeout=30.0)
+                    try: 
+                        loop = asyncio.new_event_loop()
+                        asyncio.set_event_loop(loop)
+                        loop.run_until_complete(gen())
+                        loop.close()
+                    except Exception as exc: 
+                        log(f"Edge-TTS exception on batch {start_idx}: {exc}")
+                        log(f"Batch text: {batch_text[:100]}...")
+                        self.error = f"Edge-TTS failed: {str(exc)}"
+                        with self.lock: self.state = "error"
+                        return
+                    
+                elif engine == "piper" and self.piper_bin:
+                    voice_name = s.get('voice', 'en_US-lessac-medium')
+                    model_path = os.path.expanduser(f"~/piper-voices/{voice_name}.onnx")
+                    voices_dir = os.path.expanduser("~/piper-voices")
+                    
+                    piper_success = False
+                    attempts = []
 
-                # Attempt 1: User's exact pattern (-p stdout redirect) with cwd
-                try:
-                    with open(tmp.name, 'wb') as f_out:
-                        res = subprocess.run([self.piper_bin, "-m", voice_name, "-p", "--", batch_text], 
-                                             stdout=f_out, stderr=subprocess.PIPE, cwd=voices_dir)
-                    if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
-                        piper_success = True
-                    else:
-                        attempts.append(f"Attempt 1 (-p stdout): {res.stderr.decode('utf-8', errors='ignore').strip()}")
-                except Exception as e:
-                    attempts.append(f"Attempt 1 Exception: {e}")
-
-                # Attempt 2: -m name -f file -- text (with cwd)
-                if not piper_success:
                     try:
                         res = subprocess.run([self.piper_bin, "-m", voice_name, "-f", tmp.name, "--", batch_text], 
                                              capture_output=True, text=True, cwd=voices_dir)
                         if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
                             piper_success = True
                         else:
-                            attempts.append(f"Attempt 2 (-f file): {res.stderr.strip()}")
+                            attempts.append(f"Attempt 1 (-f wav): {res.stderr.strip()}")
                     except Exception as e:
-                        attempts.append(f"Attempt 2 Exception: {e}")
+                        attempts.append(f"Attempt 1 Exception: {e}")
 
-                # Attempt 3: Absolute path to model
-                if not piper_success:
-                    try:
-                        res = subprocess.run([self.piper_bin, "-m", model_path, "-f", tmp.name, "--", batch_text], 
-                                             capture_output=True, text=True)
-                        if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
-                            piper_success = True
-                        else:
-                            attempts.append(f"Attempt 3 (abs path): {res.stderr.strip()}")
-                    except Exception as e:
-                        attempts.append(f"Attempt 3 Exception: {e}")
+                    if not piper_success:
+                        try:
+                            res = subprocess.run([self.piper_bin, "-m", model_path, "-f", tmp.name, "--", batch_text], 
+                                                 capture_output=True, text=True)
+                            if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                                piper_success = True
+                            else:
+                                attempts.append(f"Attempt 2 (abs path): {res.stderr.strip()}")
+                        except Exception as e:
+                            attempts.append(f"Attempt 2 Exception: {e}")
 
-                # Attempt 4: stdin instead of -- text
-                if not piper_success:
-                    try:
-                        res = subprocess.run([self.piper_bin, "-m", voice_name, "-f", tmp.name], 
-                                             input=batch_text, capture_output=True, text=True, cwd=voices_dir)
-                        if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
-                            piper_success = True
-                        else:
-                            attempts.append(f"Attempt 4 (stdin): {res.stderr.strip()}")
-                    except Exception as e:
-                        attempts.append(f"Attempt 4 Exception: {e}")
+                    if not piper_success:
+                        try:
+                            with open(tmp.name, 'wb') as f_out:
+                                res = subprocess.run([self.piper_bin, "-m", voice_name, "-p", "--", batch_text], 
+                                                     stdout=f_out, stderr=subprocess.PIPE, cwd=voices_dir)
+                            if res.returncode == 0 and os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 0:
+                                piper_success = True
+                            else:
+                                attempts.append(f"Attempt 3 (-p stdout): {res.stderr.decode('utf-8', errors='ignore').strip()}")
+                        except Exception as e:
+                            attempts.append(f"Attempt 3 Exception: {e}")
 
-                if not piper_success:
-                    err_msg = "Piper TTS failed all attempts.\n" + "\n".join(attempts)
-                    log(err_msg)
-                    self.error = "Piper TTS failed. Check logs for details."
-                    return
-                        
-            else:
-                if not self.espeak_bin: 
-                    self.error = "espeak not found"
-                    log("Espeak binary not found.")
-                    return
-                e = mapped["espeak"]
-                try:
-                    res = subprocess.run(
-                        [self.espeak_bin, "-v", s["voice"], "-s", str(e["speed"]), "-p", str(e["pitch"]), "-a", str(e["volume"]), "-w", tmp.name, "--", batch_text],
-                        capture_output=True, text=True
-                    )
-                    if res.returncode != 0:
-                        log(f"Espeak failed: {res.stderr}")
-                        self.error = f"espeak failed: {res.stderr}"
+                    if not piper_success:
+                        err_msg = "Piper TTS failed all attempts.\n" + "\n".join(attempts)
+                        log(err_msg)
+                        self.error = "Piper TTS failed. Check logs for details."
+                        with self.lock: self.state = "error"
                         return
-                except Exception as exc: 
-                    log(f"Espeak exception: {exc}")
-                    self.error = str(exc)
-                    return
+                            
+                else:
+                    if not self.espeak_bin: 
+                        self.error = "espeak not found"
+                        log("Espeak binary not found.")
+                        with self.lock: self.state = "error"
+                        return
+                    e = mapped["espeak"]
+                    try:
+                        res = subprocess.run(
+                            [self.espeak_bin, "-v", s["voice"], "-s", str(e["speed"]), "-p", str(e["pitch"]), "-a", str(e["volume"]), "-w", tmp.name, "--", batch_text],
+                            capture_output=True, text=True
+                        )
+                        if res.returncode != 0:
+                            log(f"Espeak failed: {res.stderr}")
+                            self.error = f"espeak failed: {res.stderr}"
+                            with self.lock: self.state = "error"
+                            return
+                    except Exception as exc: 
+                        log(f"Espeak exception: {exc}")
+                        self.error = str(exc)
+                        with self.lock: self.state = "error"
+                        return
 
-            actual_duration = get_audio_duration(tmp.name)
-            
-            cmd = get_player_cmd(self.player_bin, tmp.name)
-            if not cmd: self.error = "No audio player"; return
-            try: self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as exc: self.error = str(exc); return
-
-            if self.state == "paused" and self.proc:
-                try: self.proc.send_signal(signal.SIGSTOP)
-                except Exception: pass
-
-            weights = []
-            for w in batch_words:
-                w_len = len(w)
-                base = 1.5 + (0.15 * w_len) 
-                if w.endswith((',', '.', '!', '?', ';', ':')):
-                    base += 0.5
-                weights.append(base)
-            total_weight = sum(weights)
-            
-            if actual_duration and actual_duration > 0.1:
-                total_time = actual_duration + 0.2 
-            else:
-                wpm = s["speed"] if engine == "espeak" else 150 * (s["speed"] / 100)
-                total_time = (len(batch_words) / wpm) * 60.0 if wpm > 0 else 10.0
+                actual_duration = get_audio_duration(tmp.name)
                 
-            time_per_weight = total_time / total_weight if total_weight > 0 else 0.1
+                cmd = get_player_cmd(self.player_bin, tmp.name)
+                if not cmd: 
+                    self.error = "No audio player"
+                    with self.lock: self.state = "error"
+                    return
+                try: self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as exc: 
+                    self.error = str(exc)
+                    with self.lock: self.state = "error"
+                    return
 
-            skipped = False
-            for i, w in enumerate(batch_words):
-                self.current_word_index = start_idx + i
-                start_word_time = time.time()
-                paused_accumulator = 0.0
-                pause_start_time = None
-                word_duration = weights[i] * time_per_weight
+                if self.state == "paused" and self.proc:
+                    try: self.proc.send_signal(signal.SIGSTOP)
+                    except Exception: pass
 
-                while True:
-                    if session != self.session_id or self.stop_event.is_set(): 
-                        self._terminate_proc()
-                        return
-                    if self.skip_event.is_set(): 
-                        self.skip_event.clear()
-                        self._terminate_proc()
-                        skipped = True
-                        break
+                weights = []
+                for w in batch_words:
+                    w_len = len(w)
+                    base = 1.5 + (0.15 * w_len) 
+                    if w.endswith((',', '.', '!', '?', ';', ':')):
+                        base += 0.5
+                    weights.append(base)
+                total_weight = sum(weights)
+                
+                if actual_duration and actual_duration > 0.1:
+                    total_time = actual_duration + 0.1 
+                else:
+                    wpm = s["speed"] if engine == "espeak" else 150 * (s["speed"] / 100)
+                    total_time = (len(batch_words) / wpm) * 60.0 if wpm > 0 else 10.0
                     
-                    if self.state == "paused":
-                        if pause_start_time is None: pause_start_time = time.time()
-                        time.sleep(0.05)
-                        continue
-                    else:
-                        if pause_start_time is not None:
-                            paused_accumulator += time.time() - pause_start_time
-                            pause_start_time = None
+                time_per_weight = total_time / total_weight if total_weight > 0 else 0.1
 
-                    elapsed = (time.time() - start_word_time) - paused_accumulator
-                    if elapsed >= word_duration: break
+                skipped = False
+                for i, w in enumerate(batch_words):
+                    self.current_word_index = start_idx + i
+                    start_word_time = time.time()
+                    paused_accumulator = 0.0
+                    pause_start_time = None
+                    word_duration = weights[i] * time_per_weight
+
+                    while True:
+                        if session != self.session_id or self.stop_event.is_set(): 
+                            self._terminate_proc()
+                            return
+                        if self.skip_event.is_set(): 
+                            self.skip_event.clear()
+                            self._terminate_proc()
+                            skipped = True
+                            break
                         
-                    time.sleep(0.05)
-                    
-                if skipped:
-                    break
-            
-            if not skipped:
-                self.current_word_index = start_idx + len(batch_words)
-                    
-            if not skipped and self.proc:
-                while self.proc.poll() is None:
-                    if session != self.session_id or self.stop_event.is_set() or self.skip_event.is_set():
+                        if self.state == "paused":
+                            if pause_start_time is None: pause_start_time = time.time()
+                            time.sleep(0.02)
+                            continue
+                        else:
+                            if pause_start_time is not None:
+                                paused_accumulator += time.time() - pause_start_time
+                                pause_start_time = None
+
+                        elapsed = (time.time() - start_word_time) - paused_accumulator
+                        if elapsed >= word_duration: break
+                            
+                        time.sleep(0.02)
+                        
+                    if skipped:
                         break
-                    if self.state == "paused":
-                        time.sleep(0.1)
-                        continue
-                    time.sleep(0.05)
-                    
-            self._terminate_proc()
-            try:
-                if os.path.exists(tmp.name): os.remove(tmp.name)
-            except Exception: pass
+                
+                if not skipped:
+                    self.current_word_index = start_idx + len(batch_words)
+                        
+                if not skipped and self.proc:
+                    while self.proc.poll() is None:
+                        if session != self.session_id or self.stop_event.is_set() or self.skip_event.is_set():
+                            self._terminate_proc()
+                            break
+                        if self.state == "paused":
+                            time.sleep(0.05)
+                            continue
+                        time.sleep(0.02)
+                        
+                self._terminate_proc()
+                try:
+                    if os.path.exists(tmp.name): os.remove(tmp.name)
+                except Exception: pass
+                
+            except Exception as e:
+                # CRITICAL CATCH-ALL: Prevents silent thread death on Python 3.14
+                log(f"Worker thread crashed on batch {self.current_word_index}: {e}")
+                with self.lock:
+                    self.error = f"Playback crashed: {str(e)}"
+                    self.state = "error"
+                return
                 
         with self.lock:
             if session == self.session_id and not self.stop_event.is_set(): 
@@ -1095,7 +1167,7 @@ class SpeechManager:
 HTML_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Termux Read Aloud</title>
 <style>
 * { box-sizing: border-box; }
-:root{--bg:#0b1020;--card:rgba(17,24,39,0.92);--text:#e5e7eb;--accent:#3b82f6;--accent-2:#8b5cf6;--danger:#ef4444}
+:root{--bg:#0b1020;--card:rgba(17,24,39,0.92);--text:#e5e7eb;--accent:#3b82f6;--accent-2:#8b5cf6;--danger:#ef4444;--success:#10b981}
 body{margin:0;min-height:100vh;color:var(--text);font-family:Inter,system-ui;background:linear-gradient(180deg,#070b14,#0b1020 40%,#070b14)}
 .container{max-width:820px;margin:0 auto;padding:18px}
 h1{margin:0;font-size:28px;background:linear-gradient(90deg,#dbeafe,#c4b5fd);-webkit-background-clip:text;color:transparent;display:inline-block}
@@ -1113,7 +1185,8 @@ textarea{min-height:180px;resize:vertical;line-height:1.5}
 .btn:disabled{opacity:0.45;cursor:not-allowed}
 .primary{margin-top:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2))}
 .danger{background:linear-gradient(135deg,#dc2626,#7f1d1d)}
-.controls{display:grid;grid-template-columns:repeat(auto-fit, minmax(100px, 1fr));gap:8px;margin-top:12px}
+.success{background:linear-gradient(135deg,#10b981,#059669)}
+.controls{display:grid;grid-template-columns:repeat(auto-fit, minmax(90px, 1fr));gap:8px;margin-top:12px}
 .status-pill{display:inline-block;padding:7px 11px;border-radius:999px;font-size:12px;font-weight:900;background:rgba(148,163,184,0.14);color:#cbd5e1}
 .status-speaking{background:rgba(34,197,94,0.15);color:#4ade80}
 .status-paused{background:rgba(245,158,11,0.15);color:#fbbf24}
@@ -1186,9 +1259,32 @@ input[type="range"]{padding:0;height:32px;accent-color:var(--accent);background:
 .upload-btn:hover{opacity:0.9}
 .file-name{color:#cbd5e1;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 footer{text-align:center;margin-top:30px;color:#94a3b8;font-size:12px;padding:20px 0}
+.url-options{display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin:10px 0;}
+.url-options label{margin:0 0 4px 0; font-size:12px;}
+.url-options select{margin:0; padding:10px;}
 </style></head><body><div class="container"><header><h1>Termux Read Aloud</h1><div class="credit">Made By Aryan Giri | giriaryan694-a11y</div></header>
 <div class="tabs"><button class="tab-btn active" id="urlBtn" onclick="showTab('url')">URL Mode</button><button class="tab-btn" id="textBtn" onclick="showTab('text')">Paste Text</button><button class="tab-btn" id="fileBtn" onclick="showTab('file')">File Mode</button></div>
-<div class="card" id="urlTab"><label>Web URL</label><input id="url" type="url" placeholder="https://example.com/article"><button class="btn primary" id="readUrlBtn" onclick="speakUrl()">Read URL</button></div>
+<div class="card" id="urlTab">
+    <label>Web URL</label>
+    <input id="url" type="url" placeholder="https://example.com/article">
+    <div class="url-options">
+        <div>
+            <label>Device View</label>
+            <select id="ua_mode" onchange="pushSettings()">
+                <option value="desktop">Desktop</option>
+                <option value="mobile">Mobile</option>
+            </select>
+        </div>
+        <div>
+            <label>Reader Mode</label>
+            <select id="reader_mode" onchange="pushSettings()">
+                <option value="off">Off (Full Page)</option>
+                <option value="on">On (Article Only)</option>
+            </select>
+        </div>
+    </div>
+    <button class="btn primary" id="readUrlBtn" onclick="speakUrl()">Read URL</button>
+</div>
 <div class="card" id="textTab" style="display:none;"><label>Paste Text</label><textarea id="text" placeholder="Paste text..."></textarea><button class="btn primary" id="readTextBtn" onclick="speakText()">Read Text</button></div>
 <div class="card" id="fileTab" style="display:none;">
     <label>Upload Document or Media</label>
@@ -1208,14 +1304,21 @@ footer{text-align:center;margin-top:30px;color:#94a3b8;font-size:12px;padding:20
     </div>
 </div>
 <div class="now" id="words_container">Nothing is playing.</div>
-<div class="controls"><button class="btn" id="prevBtn" onclick="doPrev()" disabled>⏪ Prev</button><button class="btn" id="nextWordBtn" onclick="doNextWord()" disabled>Next ⏩</button><button class="btn" id="pauseBtn" onclick="doPause()" disabled>Pause</button><button class="btn danger" id="stopBtn" onclick="doStop()" disabled>Stop</button><button class="btn" id="resetBtn" onclick="doReset()" style="background:#b45309">Reset</button></div></div>
+<div class="controls">
+    <button class="btn success" id="startBtn" onclick="doStart()" disabled>▶ Start</button>
+    <button class="btn" id="prevBtn" onclick="doPrev()" disabled>⏪ Prev</button>
+    <button class="btn" id="nextWordBtn" onclick="doNextWord()" disabled>Next ⏩</button>
+    <button class="btn" id="pauseBtn" onclick="doPause()" disabled>Pause</button>
+    <button class="btn danger" id="stopBtn" onclick="doStop()" disabled>Stop</button>
+    <button class="btn" id="resetBtn" onclick="doReset()" style="background:#b45309">Reset</button>
+</div></div>
 <div class="card"><label>TTS Engine</label><select id="engine_sel" onchange="changeEngine()"></select><label>Voice</label><select id="voice" onchange="pushSettings()"></select>
 <div class="slider-row"><label>Speed</label><input id="speed" type="range" min="50" max="200" step="5" value="100" oninput="updateLabels()" onchange="pushSettings()"><span id="speedVal">100</span></div>
 <div class="slider-row"><label>Pitch</label><input id="pitch" type="range" min="50" max="150" step="1" value="100" oninput="updateLabels()" onchange="pushSettings()"><span id="pitchVal">100</span></div>
 <div class="slider-row"><label>Volume</label><input id="volume" type="range" min="50" max="200" step="5" value="100" oninput="updateLabels()" onchange="pushSettings()"><span id="volumeVal">100</span></div></div>
 <footer>Made By Aryan Giri | giriaryan694-a11y</footer></div>
 <script>
-const state = { settings: { engine: "edge-tts", voice: "", speed: 100, pitch: 100, volume: 100 } };
+const state = { settings: { engine: "edge-tts", voice: "", speed: 100, pitch: 100, volume: 100, ua_mode: "desktop", reader_mode: "off" } };
 let loaded_text_session = -1, last_highlighted = -1;
 function $(id) { return document.getElementById(id); }
 $("fileInput").addEventListener("change", function() {
@@ -1273,7 +1376,16 @@ async function changeEngine() {
     
     await pushSettings(); 
 }
-async function pushSettings() { await api("/api/settings", "POST", { voice: $("voice").value, speed: +$("speed").value, pitch: +$("pitch").value, volume: +$("volume").value }); }
+async function pushSettings() { 
+    await api("/api/settings", "POST", { 
+        voice: $("voice").value, 
+        speed: +$("speed").value, 
+        pitch: +$("pitch").value, 
+        volume: +$("volume").value,
+        ua_mode: $("ua_mode").value,
+        reader_mode: $("reader_mode").value
+    }); 
+}
 async function speakUrl() { 
     if(!$("url").value) return; 
     $("readUrlBtn").disabled=true; 
@@ -1309,6 +1421,7 @@ async function speakFile() {
 }
 async function doPause() { const st = await api("/api/status"); if (st.state === "paused") await api("/api/resume", "POST"); else await api("/api/pause", "POST"); }
 async function doStop() { await api("/api/stop", "POST"); }
+async function doStart() { await api("/api/start", "POST"); }
 async function doReset() { if(confirm("Reset everything?")) await api("/api/reset", "POST"); }
 async function doPrev() { await api("/api/prev", "POST"); }
 async function doNextWord() { await api("/api/next_word", "POST"); }
@@ -1408,6 +1521,7 @@ async function poll() {
       $("pauseBtn").textContent = st.state === "paused" ? "Resume" : "Pause";
       $("pauseBtn").disabled = !(st.state === "speaking" || st.state === "paused");
       $("stopBtn").disabled = !st.can_stop;
+      $("startBtn").disabled = !(st.total_words > 0);
       $("prevBtn").disabled = !(st.state === "speaking" || st.state === "paused" || st.total_words > 0);
       $("nextWordBtn").disabled = !(st.state === "speaking" || st.state === "paused" || st.total_words > 0);
       if (st.settings) {
@@ -1415,6 +1529,8 @@ async function poll() {
         if (document.activeElement !== $("engine_sel")) $("engine_sel").value = st.settings.engine;
         if (document.activeElement !== $("voice")) $("voice").value = st.settings.voice;
         $("speed").value = st.settings.speed; $("pitch").value = st.settings.pitch; $("volume").value = st.settings.volume; updateLabels();
+        if ($("ua_mode")) $("ua_mode").value = st.settings.ua_mode || "desktop";
+        if ($("reader_mode")) $("reader_mode").value = st.settings.reader_mode || "off";
       }
   } catch (e) {}
   isPolling = false;
@@ -1424,6 +1540,14 @@ window.onload = async () => { updateLabels(); await loadEngines(); await loadVoi
 
 class ReaderHandler(BaseHTTPRequestHandler):
     manager = None
+    
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionError):
+            # Client disconnected prematurely, silently ignore
+            pass
+
     def _send(self, code, ctype, body):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -1487,6 +1611,7 @@ class ReaderHandler(BaseHTTPRequestHandler):
             elif self.path == "/api/pause": return self._json({"ok": m.pause()})
             elif self.path == "/api/resume": return self._json({"ok": m.resume()})
             elif self.path == "/api/stop": return self._json({"ok": m.stop()})
+            elif self.path == "/api/start": return self._json({"ok": m.start()})
             elif self.path == "/api/reset": return self._json({"ok": m.reset_tool()})
             elif self.path == "/api/prev": return self._json({"ok": m.prev_word()})
             elif self.path == "/api/next_word": return self._json({"ok": m.next_word()})
@@ -1534,7 +1659,14 @@ def main():
     log(f"Opening browser at {url}...")
     open_browser(url)
     
-    ReaderServer((args.host, args.port), ReaderHandler).serve_forever()
+    server = ReaderServer((args.host, args.port), ReaderHandler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        print("\n[read-aloud] Server stopped cleanly. Goodbye!")
 
 if __name__ == "__main__":
     main()
